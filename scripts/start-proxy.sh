@@ -10,14 +10,20 @@
 #
 # 示例：
 #   bash start-proxy.sh start                              # 纯记录，不转发
-#   bash start-proxy.sh start http://corp-proxy:3128       # 记录并转发到上游代理
+#   bash start-proxy.sh start http://corp-proxy:3128       # 记录并转发到 HTTP 上游
+#   bash start-proxy.sh start socks5://127.0.0.1:40000     # 转发到 SOCKS5 上游（自动起 gost 桥接）
 #   MITM_PORT=9090 bash start-proxy.sh start               # 自定义监听端口
 #   bash start-proxy.sh export                             # 导出到 ../mitm-flows.json
 #   bash start-proxy.sh export /tmp/flows.json             # 导出到指定文件
 #
 # 环境变量：
-#   MITM_PORT        本地监听端口（默认 8080）
-#   MITM_FLOW_FILE   流量保存路径（默认 ./mitm-flows.mitm）
+#   MITM_PORT          本地监听端口（默认 8080）
+#   MITM_FLOW_FILE     流量保存路径（默认 ./mitm-flows.mitm）
+#   MITM_BRIDGE_PORT   SOCKS5 桥接的本地 HTTP 端口（默认 8082，仅 socks5 上游时用）
+#
+# 说明：mitmproxy 的 upstream 只支持 http(s)，不支持 socks5。传入 socks5:// 上游时，
+#       脚本会自动用 gost 起一个 “HTTP→SOCKS5” 桥接，再让 mitmdump 指向该桥。
+#       需预装 gost：https://github.com/go-gost/gost
 
 set -euo pipefail
 
@@ -33,6 +39,11 @@ FLOW_FILE="${MITM_FLOW_FILE:-$SCRIPT_DIR/../mitm-flows.mitm}"
 PID_FILE="/tmp/mitmproxy.pid"
 LOG_FILE="/tmp/mitmproxy.log"
 
+# SOCKS5 桥接（gost）相关
+BRIDGE_PORT="${MITM_BRIDGE_PORT:-8082}"
+BRIDGE_PID_FILE="/tmp/mitm-gost-bridge.pid"
+BRIDGE_LOG="/tmp/mitm-gost-bridge.log"
+
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
 info()  { echo -e "${GREEN}[+]${NC} $*"; }
 warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
@@ -40,6 +51,10 @@ error() { echo -e "${RED}[x]${NC} $*"; exit 1; }
 
 is_running() {
     [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null
+}
+
+bridge_running() {
+    [ -f "$BRIDGE_PID_FILE" ] && kill -0 "$(cat "$BRIDGE_PID_FILE")" 2>/dev/null
 }
 
 cmd="${1:-start}"
@@ -64,9 +79,32 @@ start)
         --quiet                           # 不输出每条请求到 stdout
     )
 
+    UPSTREAM_DISPLAY=""
     if [ -n "$UPSTREAM" ]; then
-        ARGS+=(--mode "upstream:${UPSTREAM}")
-        info "上游代理：$UPSTREAM"
+        case "$UPSTREAM" in
+            socks5://*|socks5h://*|socks://*)
+                # mitmproxy 的 upstream 不支持 socks5，自动起 gost 做 HTTP→SOCKS5 桥接
+                command -v gost >/dev/null 2>&1 || error \
+                    "需要 gost 做 SOCKS5 桥接，但未安装。\n  请先运行：bash setup.sh （会自动安装 gost）"
+                if bridge_running; then
+                    warn "gost 桥接已在运行（PID $(cat "$BRIDGE_PID_FILE")），复用"
+                else
+                    info "SOCKS5 上游：$UPSTREAM —— 启动 gost 桥接 HTTP(127.0.0.1:${BRIDGE_PORT}) → $UPSTREAM"
+                    nohup gost -L "http://127.0.0.1:${BRIDGE_PORT}" -F "$UPSTREAM" >> "$BRIDGE_LOG" 2>&1 &
+                    echo $! > "$BRIDGE_PID_FILE"
+                    sleep 1
+                    bridge_running || error "gost 桥接启动失败，查看日志：cat $BRIDGE_LOG"
+                fi
+                ARGS+=(--mode "upstream:http://127.0.0.1:${BRIDGE_PORT}")
+                UPSTREAM_DISPLAY="$UPSTREAM（经 gost 桥接 127.0.0.1:${BRIDGE_PORT}）"
+                ;;
+            *)
+                # http:// / https:// 上游：mitmproxy 原生支持，直接转发，不启动 gost
+                ARGS+=(--mode "upstream:${UPSTREAM}")
+                UPSTREAM_DISPLAY="$UPSTREAM"
+                ;;
+        esac
+        info "上游代理：$UPSTREAM_DISPLAY"
     else
         info "纯记录模式（无上游转发）"
     fi
@@ -83,7 +121,7 @@ start)
         echo "  监听      : http://127.0.0.1:${PROXY_PORT}"
         echo "  流量文件  : $FLOW_FILE"
         echo "  日志      : $LOG_FILE"
-        [ -n "$UPSTREAM" ] && echo "  上游代理  : $UPSTREAM"
+        [ -n "$UPSTREAM" ] && echo "  上游代理  : $UPSTREAM_DISPLAY"
         echo ""
         echo "  查看实时日志 : tail -f $LOG_FILE"
         echo "  回放分析    : bash $0 replay"
@@ -173,6 +211,12 @@ stop)
     else
         warn "mitmproxy 未在运行"
     fi
+    # 连带停掉 gost 桥接（若有）
+    if bridge_running; then
+        kill "$(cat "$BRIDGE_PID_FILE")" 2>/dev/null || true
+        rm -f "$BRIDGE_PID_FILE"
+        info "gost 桥接已停止"
+    fi
     ;;
 
 # ── 状态 ────────────────────────────────────────────────────────────────────
@@ -184,6 +228,10 @@ status)
         [ -f "$FLOW_FILE" ] && echo "  文件大小 : $(du -sh "$FLOW_FILE" | cut -f1)"
     else
         warn "mitmproxy 未运行"
+    fi
+    if bridge_running; then
+        info "gost 桥接运行中（PID $(cat "$BRIDGE_PID_FILE")）"
+        echo "  桥接     : http://127.0.0.1:${BRIDGE_PORT} → SOCKS5"
     fi
     ;;
 

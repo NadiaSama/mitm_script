@@ -27,6 +27,29 @@ else
     info "mitmproxy 安装完成：$(mitmproxy --version 2>&1 | head -1)"
 fi
 
+# ── 1b. 安装 gost（HTTP→SOCKS5 桥接，供 start-proxy.sh 的 socks5 上游使用） ────
+# mitmproxy 的 upstream 只支持 http(s)，不支持 socks5；需要 socks5 上游时，
+# start-proxy.sh 会用 gost 起一个 HTTP→SOCKS5 桥接。这里预装好。
+GOST_VERSION="3.2.6"
+info "安装 gost（SOCKS5 桥接用）..."
+if command -v gost &>/dev/null; then
+    warn "gost 已存在：$(gost -V 2>&1 | head -1)，跳过安装"
+else
+    case "$(uname -m)" in
+        x86_64|amd64)  GOST_ARCH="amd64" ;;
+        aarch64|arm64) GOST_ARCH="arm64" ;;
+        *) error "未知架构 $(uname -m)，请手动安装 gost：https://github.com/go-gost/gost/releases" ;;
+    esac
+    GOST_URL="https://github.com/go-gost/gost/releases/download/v${GOST_VERSION}/gost_${GOST_VERSION}_linux_${GOST_ARCH}.tar.gz"
+    TMP_GOST="$(mktemp -d)"
+    info "下载 gost v${GOST_VERSION}（${GOST_ARCH}）..."
+    curl -sL --max-time 120 -o "$TMP_GOST/gost.tar.gz" "$GOST_URL"
+    tar xzf "$TMP_GOST/gost.tar.gz" -C "$TMP_GOST" gost
+    sudo install -m755 "$TMP_GOST/gost" /usr/local/bin/gost
+    rm -rf "$TMP_GOST"
+    info "gost 安装完成：$(gost -V 2>&1 | head -1)"
+fi
+
 # ── 2. 生成 mitmproxy CA 证书（启动一次即可生成） ────────────────────────────
 CA_DIR="$HOME/.mitmproxy"
 CA_PEM="$CA_DIR/mitmproxy-ca-cert.pem"
@@ -84,6 +107,7 @@ echo "  Setup 完成！"
 echo ""
 echo "  下一步："
 echo "    1. 启动代理：  bash start-proxy.sh"
+echo "       socks5 上游：bash start-proxy.sh start socks5://127.0.0.1:40000"
 echo "    2. 运行程序：  bash run-with-proxy.sh <你的命令>"
 echo "       示例：      bash run-with-proxy.sh claude"
 echo "       示例：      bash run-with-proxy.sh ./my-go-binary"
